@@ -103,6 +103,7 @@ def _extract_archive_to_folder(source_archive: Path, destination_folder: Path):
         except TypeError:
             # Fall back to extractall without filter parameter for older Python versions
             archive.extractall(destination_folder)
+        return archive.getmembers()
 
 
 def _save_and_unpack_stream_response_to_folder(
@@ -116,8 +117,29 @@ def _save_and_unpack_stream_response_to_folder(
         results_folder: The folder to save and extract results into
     """
     archive_path = _write_stream_to_tmp_file(stream)
-    _extract_archive_to_folder(archive_path, results_folder)
+    members = _extract_archive_to_folder(archive_path, results_folder)
     archive_path.unlink()
+    return members
+
+
+def _log_job_stderr(path: Path) -> None:
+    """Show the end of the diagnostic without loading a large log into memory."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return
+        with path.open("rb") as stream:
+            offset = max(0, stream.seek(0, 2) - 16384)
+            stream.seek(offset)
+            data = stream.read(16384)
+    except OSError as err:
+        logger.warning("Could not read job stderr: %s", err)
+        return
+
+    text = data.decode("utf-8", errors="replace")
+    text = "".join(c for c in text if c.isprintable() or c in "\n\t")
+    if text.strip():
+        prefix = "Job stderr (last 16 KiB)" if offset else "Job stderr"
+        logger.error("%s:\n%s", prefix, text.rstrip())
 
 
 class QiboJob:
@@ -258,7 +280,7 @@ class QiboJob:
         self.results_folder.mkdir(parents=True, exist_ok=True)
 
         try:
-            _save_and_unpack_stream_response_to_folder(
+            members = _save_and_unpack_stream_response_to_folder(
                 response.iter_content(), self.results_folder
             )
         except tarfile.ReadError as err:
@@ -269,6 +291,10 @@ class QiboJob:
             logger.error(
                 "Job exited with error. Results folder: %s", self.results_folder
             )
+            # The job directory may still contain files from a previous download.
+            stderr = Path("stderr.out")
+            if any(m.isfile() and Path(m.name) == stderr for m in members):
+                _log_job_stderr(self.results_folder / stderr)
             return None
 
         self.results_path = self.results_folder / "results.npy"

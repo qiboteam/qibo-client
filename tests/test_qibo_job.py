@@ -113,6 +113,27 @@ def test__save_and_unpack_stream_response_to_folder(monkeypatch, tmp_path: Path)
     assert not archive_path.is_file()
 
 
+def test_log_job_stderr_keeps_tail(tmp_path, caplog):
+    path = tmp_path / "stderr.out"
+    path.write_bytes(b"first" + b"." * 20000 + b"last")
+    qibo_job._log_job_stderr(path)
+    assert "last 16 KiB" in caplog.text
+    assert "first" not in caplog.text
+    assert caplog.messages[-1].endswith("last")
+
+
+def test_log_job_stderr_unreadable(tmp_path, monkeypatch, caplog):
+    path = tmp_path / "stderr.out"
+    path.touch()
+
+    def unreadable(*args):
+        raise PermissionError("unreadable")
+
+    monkeypatch.setattr(Path, "open", unreadable)
+    qibo_job._log_job_stderr(path)
+    assert "Could not read job stderr" in caplog.text
+
+
 FAKE_PID = "fakePid"
 FAKE_URL = "http://fake.endpoint.com"
 FAKE_CIRCUIT = {"fake": "circuit"}
@@ -263,20 +284,35 @@ class TestQiboJob:
         assert result is None
 
     @responses.activate
-    def test_result_with_job_status_error(self, monkeypatch, refresh_job):
+    @pytest.mark.parametrize(
+        "stderr", [None, b"", b"invalid input\xff\n", b"bad \x1b[31mjob\x1b[0m"]
+    )
+    def test_result_with_job_status_error(
+        self, monkeypatch, refresh_job, tmp_path, caplog, stderr
+    ):
+        monkeypatch.setattr(qibo_job.constants, "RESULTS_BASE_FOLDER", tmp_path)
+        folder = tmp_path / FAKE_PID
+        folder.mkdir()
+        (folder / "stderr.out").write_bytes(b"old diagnostic")
+        path = tmp_path / ARCHIVE_NAME
+        with tarfile.open(path, "w:gz") as archive:
+            if stderr is not None:
+                src = tmp_path / "stderr.out"
+                src.write_bytes(stderr)
+                archive.add(src, arcname="./stderr.out")
+
         endpoint = FAKE_URL + f"/api/jobs/{FAKE_PID}/download/"
-        responses.add(responses.GET, endpoint, status=200)
+        responses.add(responses.GET, endpoint, status=200, body=path.read_bytes())
         info_endpoint = FAKE_URL + f"/api/jobs/{FAKE_PID}/"
         responses.add(
             responses.GET, info_endpoint, json={"status": "error"}, status=200
         )
-
-        monkeypatch.setattr(
-            "qibo_client.qibo_job._save_and_unpack_stream_response_to_folder",
-            lambda *args: "ok",
-        )
-        result = self.obj.result()
-        assert result is None
+        assert self.obj.result() is None
+        assert "Job exited with error" in caplog.text
+        assert "old diagnostic" not in caplog.text
+        assert all("\x1b" not in msg for msg in caplog.messages)
+        if stderr:
+            assert stderr.split()[0].decode() in caplog.text
 
     @responses.activate
     def test_result_with_job_status_success(self, monkeypatch, refresh_job):
